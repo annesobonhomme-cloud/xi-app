@@ -1,0 +1,23 @@
+name: Fabrique Xi (.nwa)
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: write
+
+jobs:
+  nwa:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Outils (compilateur ARM)
+        run: sudo apt-get update && sudo apt-get install -y build-essential gcc-arm-none-eabi
+      - name: Compiler l'app
+        run: make
+      - name: Où est le .nwa ?
+        run: find . -name '*.nwa'
+      - name: Publier le lien de téléchargement
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: derniere-version
+          name: "Xi ASM - derniere version"
+          files: "**/*.nwa"
