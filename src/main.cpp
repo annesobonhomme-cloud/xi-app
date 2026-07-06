@@ -194,7 +194,9 @@ class AsmLexer {
 
 #include <cstdint>
 #include <functional>
-#include <stdexcept>
+#include <csetjmp>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -202,10 +204,24 @@ class AsmLexer {
 
 namespace xi {
 
-struct AsmError : std::runtime_error {
-  int line;
-  AsmError(const std::string& msg, int l) : std::runtime_error(msg), line(l) {}
+// Système d'erreurs SANS exceptions C++ (le moule embarqué les interdit) :
+// xiFail() enregistre le message puis saute au point de reprise posé par
+// setjmp() dans runProgram — la technique classique de l'embarqué.
+struct AsmError {
+  char msg[96] = {0};
+  int line = 0;
 };
+inline AsmError& xiLastError() { static AsmError e; return e; }
+inline std::jmp_buf& xiRecovery() { static std::jmp_buf b; return b; }
+[[noreturn]] inline void xiFail(const std::string& message, int line) {
+  AsmError& e = xiLastError();
+  std::size_t n = message.size() < sizeof(e.msg) - 1 ? message.size()
+                                                     : sizeof(e.msg) - 1;
+  std::memcpy(e.msg, message.data(), n);
+  e.msg[n] = '\0';
+  e.line = line;
+  std::longjmp(xiRecovery(), 1);
+}
 
 enum class Op {
   Mov, Lea, Add, Sub, Imul, And, Or, Xor, Shl, Shr, Cmp, Inc, Dec, Neg, Not,
@@ -258,11 +274,11 @@ class Assembler {
         size_t i = skipLabels(ln, 0, [&](const std::string& name, int line) {
           if (section == 'T') {
             if (textLabels.count(name))
-              throw AsmError("étiquette dupliquée : " + name, line);
+              xiFail("étiquette dupliquée : " + name, line);
             textLabels[name] = instrCount;
           } else {
             if (dataLabels.count(name))
-              throw AsmError("étiquette dupliquée : " + name, line);
+              xiFail("étiquette dupliquée : " + name, line);
             dataLabels[name] = DATA_BASE + (unsigned)p.data.size();
           }
         });
@@ -271,9 +287,9 @@ class Assembler {
             !ln[i].up.empty() &&
             (ln[i + 1].up == "DB" || ln[i + 1].up == "DQ")) {
           if (section != 'D')
-            throw AsmError("données hors de section .data", ln[i].line);
+            xiFail("données hors de section .data", ln[i].line);
           if (dataLabels.count(ln[i].up))
-            throw AsmError("étiquette dupliquée : " + ln[i].text, ln[i].line);
+            xiFail("étiquette dupliquée : " + ln[i].text, ln[i].line);
           dataLabels[ln[i].up] = DATA_BASE + (unsigned)p.data.size();
           i++;
         }
@@ -283,12 +299,12 @@ class Assembler {
         if (t0.up == "GLOBAL" || t0.up == "BITS") continue;
         if (t0.up == "DB" || t0.up == "DQ") {
           if (section != 'D')
-            throw AsmError(t0.text + " hors de section .data", t0.line);
+            xiFail(t0.text + " hors de section .data", t0.line);
           layoutData(p.data, ln, i);
           continue;
         }
         if (t0.cls == AsmClass::Keyword) { instrCount++; continue; }
-        throw AsmError("instruction ou directive attendue : " + t0.text,
+        xiFail("instruction ou directive attendue : " + t0.text,
                        t0.line);
       }
     }
@@ -307,7 +323,7 @@ class Assembler {
         if (t0.up == "GLOBAL" || t0.up == "BITS" || t0.up == "DB" ||
             t0.up == "DQ") continue;
         if (section != 'T')
-          throw AsmError("instruction hors de section .text", t0.line);
+          xiFail("instruction hors de section .text", t0.line);
         p.text.push_back(encode(ln, i, textLabels, dataLabels));
       }
     }
@@ -329,11 +345,11 @@ class Assembler {
 
   static char sectionOf(const std::vector<AsmToken>& ln, size_t i) {
     if (i + 1 >= ln.size())
-      throw AsmError("nom de section attendu (.data, .text)", ln[i].line);
+      xiFail("nom de section attendu (.data, .text)", ln[i].line);
     const std::string& s = ln[i + 1].up;
     if (s == ".DATA" || s == ".BSS") return 'D';
     if (s == ".TEXT") return 'T';
-    throw AsmError("section inconnue : " + ln[i + 1].text, ln[i + 1].line);
+    xiFail("section inconnue : " + ln[i + 1].text, ln[i + 1].line);
   }
 
   static void layoutData(std::vector<uint8_t>& img,
@@ -345,10 +361,10 @@ class Assembler {
       const AsmToken& t = ln[i];
       if (t.text == "," && t.up.empty()) { i++; expectValue = true; continue; }
       if (!expectValue)
-        throw AsmError("virgule attendue dans " + std::string(wide ? "dq" : "db"),
+        xiFail("virgule attendue dans " + std::string(wide ? "dq" : "db"),
                        t.line);
       if (t.cls == AsmClass::String) {
-        if (wide) throw AsmError("chaîne interdite dans dq", t.line);
+        if (wide) xiFail("chaîne interdite dans dq", t.line);
         const std::string v = stripQuotes(t.text);
         for (char c : v) img.push_back((uint8_t)c);
       } else if (t.cls == AsmClass::Number) {
@@ -357,11 +373,11 @@ class Assembler {
           for (int k = 0; k < 8; ++k) img.push_back((uint8_t)(v >> (8 * k)));
         } else {
           if (v < 0 || v > 255)
-            throw AsmError("db attend des octets (0-255)", t.line);
+            xiFail("db attend des octets (0-255)", t.line);
           img.push_back((uint8_t)v);
         }
       } else {
-        throw AsmError("valeur invalide dans les données : " + t.text, t.line);
+        xiFail("valeur invalide dans les données : " + t.text, t.line);
       }
       expectValue = false;
       i++;
@@ -369,13 +385,19 @@ class Assembler {
   }
 
   static long long parseNumber(const AsmToken& t) {
-    try {
-      if (t.text.size() > 2 && (t.text[1] == 'x' || t.text[1] == 'X'))
-        return (long long)std::stoull(t.text.substr(2), nullptr, 16);
-      return std::stoll(t.text);
-    } catch (...) {
-      throw AsmError("nombre invalide : " + t.text, t.line);
+    const std::string& x = t.text;
+    char* end = nullptr;
+    long long v = 0;
+    if (x.size() > 2 && (x[1] == 'x' || x[1] == 'X')) {
+      v = (long long)std::strtoull(x.c_str() + 2, &end, 16);
+      if (end == x.c_str() + 2 || *end != '\0')
+        xiFail("nombre invalide : " + x, t.line);
+    } else {
+      v = std::strtoll(x.c_str(), &end, 10);
+      if (end == x.c_str() || *end != '\0')
+        xiFail("nombre invalide : " + x, t.line);
     }
+    return v;
   }
 
   static std::string stripQuotes(const std::string& s) {
@@ -415,7 +437,7 @@ class Assembler {
     const AsmToken& t0 = ln[i];
     const Spec* sp = specOf(t0.up);
     if (!sp)
-      throw AsmError("mnémonique hors du niveau 1 : " + t0.text, t0.line);
+      xiFail("mnémonique hors du niveau 1 : " + t0.text, t0.line);
     Instr ins;
     ins.op = sp->op;
     ins.mn = t0.text;
@@ -425,12 +447,12 @@ class Assembler {
       ins.a = parseOperand(ln, i, t0.line);
       if (sp->arity == 2) {
         if (i < ln.size() && ln[i].text == ",") i++;
-        else throw AsmError("virgule attendue après le 1er opérande", t0.line);
+        else xiFail("virgule attendue après le 1er opérande", t0.line);
         ins.b = parseOperand(ln, i, t0.line);
       }
     }
     if (i < ln.size())
-      throw AsmError("trop d'opérandes pour " + t0.text, ln[i].line);
+      xiFail("trop d'opérandes pour " + t0.text, ln[i].line);
     resolve(ins.a, sp->jump, textL, dataL);
     resolve(ins.b, false, textL, dataL);
     check(ins);
@@ -439,20 +461,20 @@ class Assembler {
 
   static Operand parseOperand(const std::vector<AsmToken>& ln, size_t& i,
                               int line) {
-    if (i >= ln.size()) throw AsmError("opérande attendu", line);
+    if (i >= ln.size()) xiFail("opérande attendu", line);
     Operand o;
     const AsmToken& t = ln[i];
     o.line = t.line;
     if (t.text == "[" && t.up.empty()) {  // [reg] ou [étiquette]
       i++;
-      if (i >= ln.size()) throw AsmError("'[' non fermé", line);
+      if (i >= ln.size()) xiFail("'[' non fermé", line);
       const AsmToken& in = ln[i];
       if (in.cls == AsmClass::Register) { o.kind = Operand::MemReg; o.reg = asmRegId(in.up); }
       else if (in.cls == AsmClass::Default && !in.up.empty()) { o.kind = Operand::MemAddr; o.label = in.up; }
-      else throw AsmError("registre ou étiquette attendu entre [ ]", in.line);
+      else xiFail("registre ou étiquette attendu entre [ ]", in.line);
       i++;
       if (i >= ln.size() || ln[i].text != "]")
-        throw AsmError("']' attendu", in.line);
+        xiFail("']' attendu", in.line);
       i++;
       return o;
     }
@@ -460,12 +482,12 @@ class Assembler {
     if (t.text == "-" && t.up.empty()) {
       i++;
       if (i >= ln.size() || ln[i].cls != AsmClass::Number)
-        throw AsmError("nombre attendu après -", t.line);
+        xiFail("nombre attendu après -", t.line);
       o.kind = Operand::Imm; o.imm = -parseNumber(ln[i]); i++; return o;
     }
     if (t.cls == AsmClass::Number) { o.kind = Operand::Imm; o.imm = parseNumber(t); i++; return o; }
     if (t.cls == AsmClass::Default && !t.up.empty()) { o.kind = Operand::Label; o.label = t.up; i++; return o; }
-    throw AsmError("opérande invalide : " + t.text, t.line);
+    xiFail("opérande invalide : " + t.text, t.line);
   }
 
   static void resolve(Operand& o, bool jumpTarget,
@@ -475,18 +497,18 @@ class Assembler {
       if (jumpTarget) {
         auto it = textL.find(o.label);
         if (it == textL.end())
-          throw AsmError("étiquette de saut inconnue : " + o.label, o.line);
+          xiFail("étiquette de saut inconnue : " + o.label, o.line);
         o.kind = Operand::Imm; o.imm = (long long)it->second;
       } else {
         auto it = dataL.find(o.label);
         if (it == dataL.end())
-          throw AsmError("étiquette de donnée inconnue : " + o.label, o.line);
+          xiFail("étiquette de donnée inconnue : " + o.label, o.line);
         o.kind = Operand::Imm; o.imm = (long long)it->second;
       }
     } else if (o.kind == Operand::MemAddr) {
       auto it = dataL.find(o.label);
       if (it == dataL.end())
-        throw AsmError("étiquette de donnée inconnue : " + o.label, o.line);
+        xiFail("étiquette de donnée inconnue : " + o.label, o.line);
       o.imm = (long long)it->second;
     }
   }
@@ -496,21 +518,21 @@ class Assembler {
       return o.kind == Operand::MemAddr || o.kind == Operand::MemReg;
     };
     if (isMem(ins.a) && isMem(ins.b))
-      throw AsmError("mémoire vers mémoire interdit (passe par un registre)",
+      xiFail("mémoire vers mémoire interdit (passe par un registre)",
                      ins.line);
     switch (ins.op) {
       case Op::Lea:
         if (ins.a.kind != Operand::Reg || ins.b.kind != Operand::MemAddr)
-          throw AsmError("lea attend : lea registre, [étiquette]", ins.line);
+          xiFail("lea attend : lea registre, [étiquette]", ins.line);
         break;
       case Op::Pop: case Op::Inc: case Op::Dec: case Op::Neg: case Op::Not:
         if (ins.a.kind != Operand::Reg)
-          throw AsmError(ins.mn + " attend un registre", ins.line);
+          xiFail(ins.mn + " attend un registre", ins.line);
         break;
       case Op::Add: case Op::Sub: case Op::Imul: case Op::And: case Op::Or:
       case Op::Xor: case Op::Shl: case Op::Shr: case Op::Mov: case Op::Cmp:
         if (ins.a.kind == Operand::Imm)
-          throw AsmError("la destination de " + ins.mn +
+          xiFail("la destination de " + ins.mn +
                          " ne peut pas être un immédiat", ins.line);
         break;
       default: break;
@@ -529,7 +551,7 @@ class X64VM {
         ram_(RAM_SIZE, 0) {
     for (size_t k = 0; k < p_.data.size(); ++k) {
       if (Assembler::DATA_BASE + k >= RAM_SIZE)
-        throw AsmError("section .data trop grande", 1);
+        xiFail("section .data trop grande", 1);
       ram_[Assembler::DATA_BASE + k] = p_.data[k];
     }
     reg_[7] = RAM_SIZE;  // rsp au sommet, pile descendante
@@ -554,7 +576,7 @@ class X64VM {
       return false;
     }
     if (++steps_ > MAX_STEPS)
-      throw AsmError("trop d'instructions exécutées (boucle infinie ?)",
+      xiFail("trop d'instructions exécutées (boucle infinie ?)",
                      p_.text[rip_].line);
     const Instr& I = p_.text[rip_];
     last_ = &I;
@@ -623,7 +645,7 @@ class X64VM {
       case Operand::Imm: return (uint64_t)o.imm;
       case Operand::MemAddr: return load64((uint64_t)o.imm, o.line);
       case Operand::MemReg: return load64(reg_[o.reg], o.line);
-      default: throw AsmError("opérande manquant", o.line);
+      default: xiFail("opérande manquant", o.line);
     }
   }
   void store(const Operand& o, uint64_t v) {
@@ -631,12 +653,12 @@ class X64VM {
       case Operand::Reg: reg_[o.reg] = v; break;
       case Operand::MemAddr: store64((uint64_t)o.imm, v, o.line); break;
       case Operand::MemReg: store64(reg_[o.reg], v, o.line); break;
-      default: throw AsmError("destination invalide", o.line);
+      default: xiFail("destination invalide", o.line);
     }
   }
   void bounds(uint64_t addr, int line) {
     if (addr + 8 > RAM_SIZE)
-      throw AsmError("accès mémoire hors limites (adresse " +
+      xiFail("accès mémoire hors limites (adresse " +
                      std::to_string((long long)addr) + ")", line);
   }
   uint64_t load64(uint64_t a, int line) {
@@ -650,13 +672,13 @@ class X64VM {
     for (int k = 0; k < 8; ++k) ram_[a + k] = (uint8_t)(v >> (8 * k));
   }
   void push(uint64_t v, int line) {
-    if (reg_[7] < 8) throw AsmError("débordement de pile", line);
+    if (reg_[7] < 8) xiFail("débordement de pile", line);
     reg_[7] -= 8;
     store64(reg_[7], v, line);
   }
   uint64_t pop(int line) {
     if (reg_[7] + 8 > RAM_SIZE)
-      throw AsmError("pile vide (pop/ret de trop ?)", line);
+      xiFail("pile vide (pop/ret de trop ?)", line);
     uint64_t v = load64(reg_[7], line);
     reg_[7] += 8;
     return v;
@@ -666,9 +688,9 @@ class X64VM {
     const uint64_t n = reg_[0];              // rax
     if (n == 1) {                            // write(rdi, rsi, rdx)
       uint64_t addr = reg_[4], len = reg_[3];
-      if (len > 4096) throw AsmError("write : longueur > 4096", line);
+      if (len > 4096) xiFail("write : longueur > 4096", line);
       if (addr + len > RAM_SIZE)
-        throw AsmError("write : lecture hors mémoire", line);
+        xiFail("write : lecture hors mémoire", line);
       std::string out;
       for (uint64_t k = 0; k < len; ++k) out += (char)ram_[addr + k];
       write_(out);
@@ -679,7 +701,7 @@ class X64VM {
       uint64_t addr = reg_[4], cap = reg_[3];
       uint64_t cnt = s.size() < cap ? s.size() : cap;
       if (addr + cnt > RAM_SIZE)
-        throw AsmError("read : écriture hors mémoire", line);
+        xiFail("read : écriture hors mémoire", line);
       for (uint64_t k = 0; k < cnt; ++k) ram_[addr + k] = (uint8_t)s[k];
       reg_[0] = cnt;
     } else if (n == 60) {                    // exit(rdi)
@@ -687,7 +709,7 @@ class X64VM {
       cleanExit_ = true;
       exitCode_ = (long long)reg_[5];
     } else {
-      throw AsmError("syscall inconnu au niveau 1 : rax=" +
+      xiFail("syscall inconnu au niveau 1 : rax=" +
                      std::to_string((long long)n) +
                      " (0=read, 1=write, 60=exit)", line);
     }
@@ -1132,22 +1154,28 @@ class Console {
 };
 
 // ------------------------------------------------ Exécuter un programme ----
+inline void runProgramInner(const std::string& source, Console& out) {
+  AsmLexer lex(source);
+  auto prog = Assembler::assemble(lex.tokenize());
+  X64VM vm(std::move(prog),
+           [&](const std::string& s) { out.write(s); },
+           []() { return std::string(); });  // read : niveau 2
+  vm.run();
+  if (vm.exitedCleanly())
+    out.note("- exit(" + std::to_string(vm.exitCode()) + ") -", color::Gray);
+  else
+    out.note("- fin sans exit (syscall 60) -", color::Gray);
+}
+
 inline void runProgram(const std::string& source, Console& out) {
-  try {
-    AsmLexer lex(source);
-    auto prog = Assembler::assemble(lex.tokenize());
-    X64VM vm(std::move(prog),
-             [&](const std::string& s) { out.write(s); },
-             []() { return std::string(); });  // read : niveau 2
-    vm.run();
-    if (vm.exitedCleanly())
-      out.note("- exit(" + std::to_string(vm.exitCode()) + ") -", color::Gray);
-    else
-      out.note("- fin sans exit (syscall 60) -", color::Gray);
-  } catch (const AsmError& e) {
+  if (setjmp(xiRecovery()) != 0) {
+    // xiFail() nous ramène ici, message et ligne déjà enregistrés.
+    const AsmError& e = xiLastError();
     out.note("Erreur ligne " + std::to_string(e.line) + " :", color::Red);
-    out.note(e.what(), color::Red);
+    out.note(e.msg, color::Red);
+    return;
   }
+  runProgramInner(source, out);
 }
 
 // --------------------------------------------- Listes (VAR, boîte à outils) -
@@ -1214,7 +1242,8 @@ inline bool pressed(uint64_t now, uint64_t prev, int k) {
 #ifndef XI_PC_TEST
 // ======================================================== CALCULATRICE =====
 extern "C" const char eadk_app_name[] = "ASM Xi";
-extern "C" const uint32_t eadk_app_api_level = 0;
+extern "C" const uint32_t eadk_api_level = 0;      // nom protégé par le Makefile
+extern "C" const uint32_t eadk_app_api_level = 0;  // alias de prudence
 
 namespace xi {
 
